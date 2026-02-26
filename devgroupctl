@@ -1,58 +1,70 @@
 #!/usr/bin/env bash
+
 set -euo pipefail
 
 # devgroupctl: Manage /etc/iproute2/group and assign interfaces to groups.
-# - Create/rename/delete named groups (mapped to numeric IDs)
-# - Assign/unassign interfaces to/from groups (via `ip link set ... group`)
-# - List groups and show group members (interfaces)
+# - Create/rename/delete named groups (mapped to numeric IDs ≥1)
+# - Assign/unassign interfaces (via `ip link set ... group`)
+# - List groups and show members
 #
 # Usage examples:
 #   devgroupctl list
-#   devgroupctl add lan            # auto-assigns next free ID
-#   devgroupctl add dmz --id 20    # explicit ID
-#   devgroupctl rename lan inside
-#   devgroupctl assign inside eth0 br0 wg0
-#   devgroupctl show inside        # or numeric ID
-#   devgroupctl unassign inside eth0 wg0
-#   devgroupctl del inside
-#
-# Dry-run:
-#   DRY_RUN=true devgroupctl assign lan eth0
+#   devgroupctl add lan
+#   devgroupctl add dmz --id 20
+#   devgroupctl assign dmz eth1 eth2
+#   devgroupctl unassign dmz eth1 eth3          # only eth1 moved if it is in dmz
+#   devgroupctl show dmz
+#   devgroupctl del dmz
 
-GROUP_FILE="/etc/iproute2/group"
-LOCK_FILE="/run/devgroupctl.lock"
-BACKUP_SUFFIX="$(date +%Y%m%d-%H%M%S)"
+readonly GROUP_FILE="/etc/iproute2/group"
+readonly LOCK_FILE="/run/devgroupctl.lock"
+readonly VERSION="2.1"
+
 DRY_RUN="${DRY_RUN:-false}"
+BACKUP_SUFFIX="$(date +%Y%m%d-%H%M%S)_$$"
 
 usage() {
   cat <<'EOF'
 Usage:
   devgroupctl [--dry-run] <command> [args...]
+  devgroupctl --help
 
 Commands:
-  list                                 List all groups (ID -> NAME) and iface counts
-  show <name|id>                       Show group info and member interfaces
-  add  <name> [--id N]                 Add a group (auto-ID if not given)
-  rename <oldname|id> <newname>        Rename group
-  del  <name|id>                       Delete group mapping (interfaces stay in that ID)
-  assign <name|id> <if1> [if2 ...]     Assign interfaces to group
-  unassign <name|id> <if1> [if2 ...]   Move interfaces back to group 0 ("default")
-  version                              Print version
+  list                    List all groups + interface counts
+  show <name|id>          Show group details and member interfaces
+  add <name> [--id N]     Add new group (auto ID if --id omitted)
+  rename <old> <new>      Rename group
+  del <name|id>           Delete group mapping (interfaces keep numeric ID)
+  assign <name|id> <if1> [if2 ...]
+                          Assign interfaces to the group
+  unassign <name|id> <if1> [if2 ...]
+                          Move interfaces back to group 0 **only if** they are currently in the specified group
+  version                 Show version
 
 Environment:
-  DRY_RUN=true                         Print actions without changing the system
+  DRY_RUN=true            Show actions without applying changes
 EOF
 }
 
-log() { printf '%s\n' "$*"; }
-die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-run() { $DRY_RUN && log "+ $*" || eval "$*"; }
+log()     { printf '%s\n' "$*"; }
+die()     { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
-require_root() { [[ $EUID -eq 0 ]] || die "must run as root"; }
+run() {
+  if [[ "$DRY_RUN" == true ]]; then
+    printf '+ %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+require_root() {
+  [[ $EUID -eq 0 ]] || die "must run as root"
+}
 
 with_lock() {
   exec 9>"$LOCK_FILE"
-  flock -w 10 9 || die "could not acquire lock on $LOCK_FILE"
+  flock -w 10 9 || die "could not acquire lock on $LOCK_FILE (is another instance running?)"
 }
 
 ensure_group_file() {
@@ -68,161 +80,218 @@ valid_name() {
   [[ "$1" =~ ^[a-zA-Z0-9._-]{1,32}$ ]]
 }
 
-# Return lines "ID<TAB>NAME" (NAME may be "-" if absent)
 get_all_groups() {
-  awk 'NF>=1 && $1 !~ /^#/ {
-         if (NF==1) { printf "%s\t-\n",$1 } else { printf "%s\t%s\n",$1,$2 }
-       }' "$GROUP_FILE" 2>/dev/null || true
+  awk '
+    NF >= 1 && $1 !~ /^#/ {
+      if (NF == 1) printf "%s\t-\n", $1
+      else         printf "%s\t%s\n", $1, $2
+    }
+  ' "$GROUP_FILE" 2>/dev/null || true
 }
 
-# arg: name or id; echo "ID NAME" (NAME may be "-")
 resolve_group() {
-  local key="$1"
+  local key="$1" line
+  # Prefer name match (even if name looks numeric)
+  line=$(get_all_groups | awk -v nm="$key" '$2 == nm {print $0; exit}')
+  [[ -n "$line" ]] && { echo "$line"; return 0; }
+
   if [[ "$key" =~ ^[0-9]+$ ]]; then
-    get_all_groups | awk -v id="$key" '$1==id {print $0}'
-  else
-    get_all_groups | awk -v nm="$key" '$2==nm {print $0}'
+    line=$(get_all_groups | awk -v id="$key" '$1 == id {print $0; exit}')
+    [[ -n "$line" ]] && { echo "$line"; return 0; }
   fi
+  return 1
 }
 
-# first free positive integer ID (>=1)
 allocate_id() {
   local ids i
-  ids=$(get_all_groups | awk '{print $1}' | sort -n) || true
+  ids=$(get_all_groups | cut -f1 | sort -n)
+  [[ -z "$ids" ]] && { echo 1; return; }
   i=1
-  if [[ -z "$ids" ]]; then echo 1; return; fi
-  while true; do
-    if ! grep -qx "$i" <<<"$ids"; then echo "$i"; return; fi
-    i=$((i+1))
-  done
+  while grep -qxF "$i" <<<"$ids"; do ((i++)); done
+  echo "$i"
+}
+
+edit_group_file() {
+  local msg="$1"; shift
+  require_root
+  with_lock
+  ensure_group_file
+  backup_file
+
+  local tmp="${GROUP_FILE}.tmp.$$"
+  trap 'rm -f "$tmp" 2>/dev/null' EXIT
+
+  if [[ "$DRY_RUN" == true ]]; then
+    log "+ $msg (dry-run)"
+    "$@" >/dev/null || die "dry-run failed"
+    return
+  fi
+
+  "$@" > "$tmp" || die "failed to generate new file"
+  mv "$tmp" "$GROUP_FILE" || die "failed to install new file"
+  log "$msg"
 }
 
 cmd_list() {
   ensure_group_file
   printf "%-6s %-20s %s\n" "ID" "NAME" "IFACES"
-  get_all_groups | while IFS=$'\t' read -r gid gname; do
-    gname=${gname:--}
+  get_all_groups | sort -n | while IFS=$'\t' read -r gid name; do
+    name=${name:--}
     cnt=$(ip -o link show group "$gid" 2>/dev/null | wc -l | tr -d ' ')
-    printf "%-6s %-20s %s\n" "$gid" "$gname" "$cnt"
+    printf "%-6s %-20s %3d\n" "$gid" "$name" "$cnt"
   done
 }
 
 cmd_show() {
+  [[ $# -eq 1 ]] || die "usage: show <name|id>"
   local key="$1"
-  ensure_group_file
-  local line gid gname
-  line=$(resolve_group "$key") || true
-  [[ -n "$line" ]] || die "group '$key' not found"
-  gid=$(awk '{print $1}' <<<"$line")
-  gname=$(awk '{print $2}' <<<"$line"); gname=${gname:--}
-  log "Group ID:   $gid"
-  log "Group Name: $gname"
-  log "Interfaces:"
-  ip -o link show group "$gid" 2>/dev/null | awk -F': ' '{print "  - "$2}' || true
+  local line gid name
+  line=$(resolve_group "$key") || die "group '$key' not found"
+  gid=$(cut -f1 <<<"$line")
+  name=$(cut -f2 <<<"$line"); name=${name:--}
+  echo "Group ID:   $gid"
+  echo "Group Name: $name"
+  echo "Interfaces:"
+  ip -o link show group "$gid" 2>/dev/null | awk -F': ' '{print "  - "$2}' || echo "  (none)"
 }
 
 cmd_add() {
-  local name="$1" id="${2:-}"
-  require_root; with_lock; ensure_group_file
-  valid_name "$name" || die "invalid name '$name' (allowed: a-zA-Z0-9._- up to 32 chars)"
-  [[ -z "$(resolve_group "$name")" ]] || die "group name '$name' already exists"
+  local name="" id=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --id)    [[ $# -ge 2 ]] || die "--id needs value"; id="$2"; shift 2 ;;
+      --)      shift; break ;;
+      -*)      die "unknown option $1" ;;
+      *)       [[ -n "$name" ]] && die "only one name allowed"; name="$1"; shift ;;
+    esac
+  done
+  [[ -n "$name" ]] || die "group name required"
+
+  valid_name "$name" || die "invalid name '$name' (a-zA-Z0-9._- , max 32 chars)"
+
   if [[ -n "$id" ]]; then
-    [[ "$id" =~ ^[0-9]+$ ]] || die "invalid --id '$id'"
-    [[ -z "$(resolve_group "$id")" ]] || die "group id '$id' already exists"
+    [[ "$id" =~ ^[0-9]+$ ]] || die "--id must be integer"
+    [[ "$id" -gt 0 ]]       || die "ID 0 is reserved"
   else
     id=$(allocate_id)
   fi
-  backup_file
-  run awk -v id="$id" -v nm="$name" '
-    BEGIN { }
-    { print }
-    END { printf "%d %s\n", id, nm }' "$GROUP_FILE" > "${GROUP_FILE}.new"
-  run mv "${GROUP_FILE}.new" "$GROUP_FILE"
-  log "Added group: $id $name"
+
+  resolve_group "$name" >/dev/null && die "name '$name' already exists"
+  resolve_group "$id"   >/dev/null && die "ID '$id' already exists"
+
+  edit_group_file "Added group $name (ID $id)" \
+    awk -v id="$id" -v nm="$name" '{print} END{printf "%d %s\n", id, nm}' "$GROUP_FILE"
+
+  echo "→ group $id $name created"
 }
 
 cmd_rename() {
+  [[ $# -eq 2 ]] || die "usage: rename <old> <new>"
   local old="$1" new="$2"
-  require_root; with_lock; ensure_group_file
   valid_name "$new" || die "invalid new name '$new'"
   local line gid
-  line=$(resolve_group "$old") || true
-  [[ -n "$line" ]] || die "group '$old' not found"
-  gid=$(awk '{print $1}' <<<"$line")
-  [[ -z "$(resolve_group "$new")" ]] || die "target name '$new' already exists"
-  backup_file
-  run awk -v gid="$gid" -v new="$new" '
-    NF && $1 !~ /^#/ {
-      if ($1==gid) { printf "%s %s\n", $1, new; next }
-    }
-    { print }' "$GROUP_FILE" > "${GROUP_FILE}.new"
-  run mv "${GROUP_FILE}.new" "$GROUP_FILE"
-  log "Renamed group $gid to '$new'"
+  line=$(resolve_group "$old") || die "group '$old' not found"
+  gid=$(cut -f1 <<<"$line")
+  resolve_group "$new" >/dev/null && die "name '$new' already in use"
+
+  edit_group_file "Renamed $old → $new (ID $gid)" \
+    awk -v gid="$gid" -v nn="$new" '$1==gid {$2=nn} {print}' "$GROUP_FILE"
+
+  echo "→ group $gid is now named $new"
 }
 
 cmd_del() {
+  [[ $# -eq 1 ]] || die "usage: del <name|id>"
   local key="$1"
-  require_root; with_lock; ensure_group_file
   local line gid
-  line=$(resolve_group "$key") || true
-  [[ -n "$line" ]] || die "group '$key' not found"
-  gid=$(awk '{print $1}' <<<"$line")
-  backup_file
-  run awk -v gid="$gid" '
-    NF && $1 !~ /^#/ { if ($1==gid) next } { print }' "$GROUP_FILE" > "${GROUP_FILE}.new"
-  run mv "${GROUP_FILE}.new" "$GROUP_FILE"
-  log "Deleted group $gid (interfaces remain in that group until reassigned)"
+  line=$(resolve_group "$key") || die "group '$key' not found"
+  gid=$(cut -f1 <<<"$line")
+
+  edit_group_file "Deleted group mapping for $key (ID $gid)" \
+    awk -v gid="$gid" '$1 != gid || $1 ~ /^#/ {print}' "$GROUP_FILE"
+
+  echo "→ group $gid removed from mapping (interfaces keep numeric group $gid)"
 }
 
 get_gid() {
-  local key="$1" line
-  line=$(resolve_group "$key") || true
-  [[ -n "$line" ]] || die "group '$key' not found"
-  awk '{print $1}' <<<"$line"
+  local key="$1"
+  local line=$(resolve_group "$key") || die "group '$key' not found"
+  cut -f1 <<<"$line"
+}
+
+interface_in_group() {
+  local iface="$1" wanted_gid="$2"
+  local current
+  current=$(ip -o link show dev "$iface" | awk -F '[ \t]*group[ \t]*' '{print $2}' | awk '{print $1}' || echo 0)
+  [[ "$current" == "$wanted_gid" ]]
 }
 
 cmd_assign() {
-  local key="$1"; shift || true
-  [[ $# -ge 1 ]] || die "no interfaces specified"
+  [[ $# -ge 2 ]] || die "usage: assign <group> <if1> [if2 ...]"
+  local group="$1"; shift
+  local gid=$(get_gid "$group")
+
   require_root
-  local gid; gid=$(get_gid "$key")
-  for ifc in "$@"; do
-    run ip link set dev "$ifc" group "$gid"
+  local ok=0
+  for iface in "$@"; do
+    if ! ip link show dev "$iface" &>/dev/null; then
+      [[ "$DRY_RUN" == true ]] && log "Warning (dry-run): no such interface $iface" || die "no such interface: $iface"
+      continue
+    fi
+    run ip link set dev "$iface" group "$gid" && ((ok++))
   done
-  log "Assigned: $* -> group $gid"
+  [[ $ok -gt 0 ]] && log "Assigned $ok interface(s) to group $group ($gid)"
 }
 
 cmd_unassign() {
-  local key="$1"; shift || true
-  [[ $# -ge 1 ]] || die "no interfaces specified"
+  [[ $# -ge 2 ]] || die "usage: unassign <group> <if1> [if2 ...]"
+  local group="$1"; shift
+  local gid=$(get_gid "$group")
+
   require_root
-  # We accept key for symmetry, but always move to group 0
-  for ifc in "$@"; do
-    run ip link set dev "$ifc" group 0
+  local moved=() skipped=()
+
+  for iface in "$@"; do
+    if ! ip link show dev "$iface" &>/dev/null; then
+      [[ "$DRY_RUN" == true ]] && log "Warning (dry-run): no such interface $iface" || die "no such interface: $iface"
+      skipped+=("$iface")
+      continue
+    fi
+
+    if interface_in_group "$iface" "$gid"; then
+      run ip link set dev "$iface" group 0 && moved+=("$iface")
+    else
+      log "Skipped $iface (not member of group $group / $gid)"
+      skipped+=("$iface")
+    fi
   done
-  log "Unassigned: $* -> group 0"
+
+  if [[ ${#moved[@]} -gt 0 ]]; then
+    log "Unassigned ${#moved[@]} interface(s) from group $group → default: ${moved[*]}"
+  fi
+  [[ ${#skipped[@]} -gt 0 ]] && log "No action: ${skipped[*]}"
+  [[ ${#moved[@]} -eq 0 && ${#skipped[@]} -gt 0 ]] && log "No interfaces were moved."
 }
 
 main() {
-  [[ $# -ge 1 ]] || { usage; exit 1; }
-  local cmd
-  if [[ "${1:-}" == "--dry-run" ]]; then DRY_RUN=true; shift; fi
-  cmd="${1:-}"; shift || true
+  if [[ $# -eq 0 ]]; then usage; exit 1; fi
+
+  if [[ "$1" == "--help" || "$1" == "-h" ]]; then usage; exit 0; fi
+  if [[ "$1" == "--dry-run" ]]; then DRY_RUN=true; shift; fi
+
+  local cmd="$1"; shift
+
   case "$cmd" in
-    list) cmd_list ;;
-    show) [[ $# -ge 1 ]] || die "need group name or id"; cmd_show "$1" ;;
-    add)
-      [[ $# -ge 1 ]] || die "need group name"
-      if [[ "${2:-}" == "--id" ]]; then [[ $# -ge 3 ]] || die "need id value"; cmd_add "$1" "$3"; else cmd_add "$1"; fi
-      ;;
-    rename) [[ $# -eq 2 ]] || die "usage: rename <old> <new>"; cmd_rename "$1" "$2" ;;
-    del) [[ $# -ge 1 ]] || die "need group"; cmd_del "$1" ;;
-    assign) [[ $# -ge 2 ]] || die "usage: assign <group> <if1> [if2 ...]"; cmd_assign "$1" "${@:2}" ;;
-    unassign) [[ $# -ge 2 ]] || die "usage: unassign <group> <if1> [if2 ...]"; cmd_unassign "$1" "${@:2}" ;;
-    version) echo "devgroupctl 1.1";;
-    *) usage; die "unknown command: $cmd";;
+    list)      cmd_list ;;
+    show)      cmd_show "$@" ;;
+    add)       cmd_add  "$@" ;;
+    rename)    cmd_rename "$@" ;;
+    del)       cmd_del   "$@" ;;
+    assign)    cmd_assign "$@" ;;
+    unassign)  cmd_unassign "$@" ;;
+    version)   echo "devgroupctl $VERSION" ;;
+    *)         usage; die "unknown command: $cmd" ;;
   esac
 }
 
 main "$@"
-
